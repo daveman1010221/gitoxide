@@ -2258,6 +2258,7 @@ dependencies = [
  "criterion",
  "crossbeam-deque",
  "document-features",
+ "fastrand",
  "gix-chunk",
  "gix-diff",
  "gix-error",
