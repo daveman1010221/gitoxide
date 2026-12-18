@@ -1,4 +1,13 @@
+//! Git's delta format, which describes an object as instructions to copy ranges of a base object and to insert
+//! literal bytes, as pack entries of kind `OFS_DELTA` and `REF_DELTA` carry it.
+//!
+//! A delta starts with the size of the base object and the size of the result, each as a little-endian
+//! base-128 number, followed by the instructions. [`Index`] and [`encode()`] produce deltas.
 use gix_error::{ErrorExt, OptionExt, Result, bail};
+
+mod encode;
+pub use encode::{Index, encode};
+pub(crate) use encode::Tables;
 
 fn corrupt(message: &'static str) -> gix_error::Message {
     gix_error::message!("Corrupt delta data: {message}").corrupted()
