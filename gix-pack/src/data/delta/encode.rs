@@ -103,6 +103,15 @@ struct Block {
 #[derive(Debug, Clone)]
 pub struct Index<'a> {
     base: &'a [u8],
+    tables: std::borrow::Cow<'a, Tables>,
+}
+
+/// What an [`Index`] knows of its base, kept apart from the base so that whoever owns the base can keep its tables
+/// beside it, as the delta search keeps those of the objects in its window.
+#[derive(Debug, Clone)]
+pub(crate) struct Tables {
+    /// The length of the base the tables were built from.
+    base_len: usize,
     /// The bucket of a hash is `hash & mask`.
     mask: u32,
     /// The blocks of bucket `b` are `blocks[buckets[b]..buckets[b + 1]]`, in the order they appear in the base.
@@ -110,10 +119,10 @@ pub struct Index<'a> {
     blocks: Vec<Block>,
 }
 
-impl<'a> Index<'a> {
+impl Tables {
     /// Index the blocks of `base`.
-    pub fn new(base: &'a [u8]) -> Self {
-        let indexed = Self::addressable(base);
+    pub(crate) fn new(base: &[u8]) -> Self {
+        let indexed = Index::addressable(base);
         let (whole_blocks, _rest) = indexed.as_chunks::<WINDOW>();
         let num_blocks = whole_blocks.len();
         let num_buckets = (num_blocks / 4).max(16).next_power_of_two();
@@ -148,11 +157,39 @@ impl<'a> Index<'a> {
         buckets.push(u32::try_from(kept.len()).expect("at most 2^28 blocks in 4 GiB"));
         kept.shrink_to_fit();
 
-        Index {
-            base,
+        Tables {
+            base_len: base.len(),
             mask,
             buckets,
             blocks: kept,
+        }
+    }
+
+    /// The bytes these tables hold on the heap.
+    pub(crate) fn heap_size(&self) -> usize {
+        self.buckets.capacity() * std::mem::size_of::<u32>() + self.blocks.capacity() * std::mem::size_of::<Block>()
+    }
+}
+
+impl<'a> Index<'a> {
+    /// Index the blocks of `base`.
+    pub fn new(base: &'a [u8]) -> Self {
+        Index {
+            base,
+            tables: std::borrow::Cow::Owned(Tables::new(base)),
+        }
+    }
+
+    /// An index of `base` from `tables` built by [`Tables::new()`] from that same `base`.
+    pub(crate) fn from_tables(base: &'a [u8], tables: &'a Tables) -> Self {
+        assert_eq!(
+            base.len(),
+            tables.base_len,
+            "tables are used with the base they were built from"
+        );
+        Index {
+            base,
+            tables: std::borrow::Cow::Borrowed(tables),
         }
     }
 
@@ -163,7 +200,7 @@ impl<'a> Index<'a> {
 
     /// The bytes this index holds on the heap, besides the base it borrows, to account for when many are kept.
     pub fn heap_size(&self) -> usize {
-        self.buckets.capacity() * std::mem::size_of::<u32>() + self.blocks.capacity() * std::mem::size_of::<Block>()
+        self.tables.heap_size()
     }
 
     /// Append to `out` a delta that recreates `target` from the base, and return its size in bytes, or return `None`
@@ -204,7 +241,7 @@ impl<'a> Index<'a> {
         // backward over it; `hash` is that of the window `target[pos..pos + WINDOW]`, if the target holds one.
         let mut insert_from = 0;
         let mut pos = 0;
-        let mut hash = if self.blocks.is_empty() {
+        let mut hash = if self.tables.blocks.is_empty() {
             None
         } else {
             target.get(..WINDOW).map(rabin::of)
@@ -237,8 +274,11 @@ impl<'a> Index<'a> {
     /// a copy instruction.
     fn copy_at(&self, hash: u32, target: &[u8], pos: usize, insert_from: usize) -> Option<Match> {
         let base = Self::addressable(self.base);
-        let bucket = (hash & self.mask) as usize;
-        let candidates = &self.blocks[self.buckets[bucket] as usize..self.buckets[bucket + 1] as usize];
+        let Tables {
+            mask, buckets, blocks, ..
+        } = &*self.tables;
+        let bucket = (hash & mask) as usize;
+        let candidates = &blocks[buckets[bucket] as usize..buckets[bucket + 1] as usize];
 
         let mut longest: Option<(usize, usize)> = None;
         for block in candidates.iter().filter(|block| block.hash == hash) {

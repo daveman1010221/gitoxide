@@ -10,6 +10,8 @@ use crate::{data, data::output, find};
 pub mod iter_from_counts;
 pub use iter_from_counts::function::iter_from_counts;
 
+mod delta_search;
+
 /// The kind of pack entry to be written
 #[derive(PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -143,20 +145,25 @@ impl output::Entry {
             id: count.id.to_owned(),
             kind: Kind::Base(obj.kind),
             decompressed_size: obj.data.len(),
-            compressed_data: {
-                let mut out = gix_zlib::stream::deflate::Write::new(Vec::new(), compression);
-                if let Err(err) = std::io::copy(&mut &*obj.data, &mut out) {
-                    match err.kind() {
-                        std::io::ErrorKind::Other => {
-                            bail!(err.and_raise(message("Failed to compress pack entry")));
-                        }
-                        err => unreachable!("Should never see other errors than zlib, but got {:?}", err),
-                    }
-                }
-                out.flush()
-                    .or_raise(|| message("Failed to finish compressing pack entry"))?;
-                out.into_inner()
+            compressed_data: deflate(obj.data, compression)?,
+        })
+    }
+
+    /// Create a new instance from the given `oid` stored as `delta` against the entry at `base_index`,
+    /// which must precede it, deflating it with `compression`.
+    pub(crate) fn from_delta(
+        count: &output::Count,
+        base_index: usize,
+        delta: &[u8],
+        compression: gix_zlib::Compression,
+    ) -> Result<Self> {
+        Ok(output::Entry {
+            id: count.id.to_owned(),
+            kind: Kind::DeltaRef {
+                object_index: base_index,
             },
+            decompressed_size: delta.len(),
+            compressed_data: deflate(delta, compression)?,
         })
     }
 
@@ -187,4 +194,20 @@ impl output::Entry {
             },
         }
     }
+}
+
+/// Deflate `data` with `compression`, as a pack entry holds it.
+fn deflate(mut data: &[u8], compression: gix_zlib::Compression) -> Result<Vec<u8>> {
+    let mut out = gix_zlib::stream::deflate::Write::new(Vec::new(), compression);
+    if let Err(err) = std::io::copy(&mut data, &mut out) {
+        match err.kind() {
+            std::io::ErrorKind::Other => {
+                bail!(err.and_raise(message("Failed to compress pack entry")));
+            }
+            err => unreachable!("Should never see other errors than zlib, but got {:?}", err),
+        }
+    }
+    out.flush()
+        .or_raise(|| message("Failed to finish compressing pack entry"))?;
+    Ok(out.into_inner())
 }

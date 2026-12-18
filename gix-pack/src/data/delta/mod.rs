@@ -7,6 +7,7 @@ use gix_error::{ErrorExt, OptionExt, Result, bail};
 
 mod encode;
 pub use encode::{Index, encode};
+pub(crate) use encode::Tables;
 
 fn corrupt(message: &'static str) -> gix_error::Message {
     gix_error::message!("Corrupt delta data: {message}").corrupted()

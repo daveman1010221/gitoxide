@@ -296,7 +296,7 @@ The top-level crate that acts as hub to all functionality provided by the `gix-*
             * [x] input objects as-is
             * [x] pack only changed objects as derived from input
             * [x] base object compression
-            * [ ] delta compression
+            * [x] delta compression, as `git pack-objects --no-reuse-delta` does
                * [ ] respect the `delta=false` attribute
             * [x] create 'thin' pack, i.e. deltas that are based on objects the other side has.
             * [x] parallel implementation that scales perfectly

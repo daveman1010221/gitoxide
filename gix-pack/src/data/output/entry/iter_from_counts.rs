@@ -11,7 +11,7 @@ pub(crate) mod function {
     };
 
     use super::{Mode, Options, Outcome, ProgressId, reduce, util};
-    use crate::data::output;
+    use crate::data::output::{self, entry::delta_search};
 
     /// Given a known list of object `counts`, calculate entries ready to be put into a data pack.
     ///
@@ -63,7 +63,8 @@ pub(crate) mod function {
     {
         let (chunk_size, thread_limit, _) =
             parallel::optimize_chunk_size_and_thread_limit(chunk_size, Some(counts.len()), thread_limit, None);
-        {
+        // Delta compression reads every object as it is, wherever it is stored.
+        if mode == Mode::PackCopyAndBaseObjects {
             let progress = Arc::new(parking_lot::Mutex::new(
                 progress.add_child_with_id("resolving".into(), ProgressId::ResolveCounts.into()),
             ));
@@ -133,11 +134,39 @@ pub(crate) mod function {
 
                 index
             }
+            Mode::DeltaCompression { .. } => Vec::new(),
+        };
+        let delta_search = match mode {
+            Mode::PackCopyAndBaseObjects => None,
+            Mode::DeltaCompression {
+                window,
+                depth,
+                window_memory,
+            } => {
+                let mut progress = progress.add_child_with_id("sorting".into(), ProgressId::SortEntries.into());
+                progress.init(Some(counts.len()), gix_utils::progress::count("counts"));
+                let start = std::time::Instant::now();
+                let plan = delta_search::Plan::new(&counts, &db, thread_limit, window)?;
+                progress.set(counts.len());
+                progress.show_throughput(start);
+                Some((
+                    Arc::new(plan),
+                    delta_search::Search {
+                        window,
+                        depth,
+                        window_memory,
+                        compression,
+                    },
+                ))
+            }
         };
 
         let counts = Arc::new(counts);
         let progress = Arc::new(parking_lot::Mutex::new(progress));
-        let chunks = util::ChunkRanges::new(chunk_size, counts.len());
+        let chunks = match &delta_search {
+            None => util::Chunks::Sized(util::ChunkRanges::new(chunk_size, counts.len())),
+            Some((plan, _)) => util::Chunks::Listed(plan.segments.clone().into_iter()),
+        };
 
         Ok(parallel::Stepwise::new(
             chunks.enumerate(),
@@ -156,6 +185,11 @@ pub(crate) mod function {
             {
                 let counts = Arc::clone(&counts);
                 move |(chunk_id, chunk_range): (SequenceId, std::ops::Range<usize>), (buf, progress)| {
+                    if let Some((plan, search)) = &delta_search {
+                        progress.init(Some(chunk_range.len()), gix_utils::progress::count("objects"));
+                        let (out, stats) = search.segment(plan, &counts, chunk_range, &db, buf, progress)?;
+                        return Ok((chunk_id, out, stats));
+                    }
                     let mut out = Vec::new();
                     let chunk = &counts[chunk_range];
                     let mut stats = Outcome::default();
@@ -255,6 +289,25 @@ pub(crate) mod function {
 }
 
 mod util {
+    /// The ranges of counts each unit of work handles.
+    pub enum Chunks {
+        /// Of the same size.
+        Sized(ChunkRanges),
+        /// As listed.
+        Listed(std::vec::IntoIter<std::ops::Range<usize>>),
+    }
+
+    impl Iterator for Chunks {
+        type Item = std::ops::Range<usize>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            match self {
+                Chunks::Sized(ranges) => ranges.next(),
+                Chunks::Listed(ranges) => ranges.next(),
+            }
+        }
+    }
+
     #[derive(Clone)]
     pub struct ChunkRanges {
         cursor: usize,
@@ -374,6 +427,40 @@ mod types {
         /// from existing pack compression and spending the smallest possible time on compressing unpacked objects at
         /// the cost of bandwidth.
         PackCopyAndBaseObjects,
+        /// Store each object as a delta against a similar object of the pack where that makes it smaller, and whole
+        /// otherwise, as `git pack-objects --no-reuse-delta` does. Nothing is copied from existing packs: every object
+        /// is decoded, and with it each delta already stored, so this mode costs time in proportion to the uncompressed
+        /// size of all objects, and a pack written with it is as small whether its objects were loose or packed.
+        ///
+        /// The objects are sorted as `git` sorts them for its delta search: by kind, by `git`'s hash of their path,
+        /// which places versions of a file next to each other, by size, largest first, and by their order in the input.
+        /// An object's path is the one it has through the first tree among the objects that names it, and none if no
+        /// tree does, so the trees of the objects should be among them, as they are when counted from commits. Each
+        /// object is then tried against the `window` objects before it, and kept as the smallest delta found, if any,
+        /// under `git`'s rules for when a delta is worth it. Entries are produced in that order, so the base of each
+        /// delta precedes it in the pack, as an `OFS_DELTA` needs.
+        ///
+        /// The objects are searched in independent segments of consecutive objects, in parallel, and the output only
+        /// depends on the input and this configuration, not on the amount of threads. A segment holds at least 64
+        /// windows of objects. [`chunk_size`](Options::chunk_size) and [`allow_thin_pack`](Options::allow_thin_pack)
+        /// are not used in this mode.
+        ///
+        /// Before the search, every object is read once to learn its kind, size and path, holding some 80 bytes per
+        /// object. During it, each thread holds the objects of its window and their delta indices, which
+        /// `window_memory` bounds, and the compressed entries of one segment, which are passed on as a chunk.
+        DeltaCompression {
+            /// The amount of objects before an object that it is tried against, as `git pack-objects --window`. With 0,
+            /// no deltas are made. `git` uses 10 by default (`pack.window`).
+            window: u32,
+            /// The longest chain of deltas an object may need to be read, so an object is a delta against an object
+            /// that is at most `depth - 1` deltas deep. With 0, no deltas are made. `git` uses 50 by default
+            /// (`pack.depth`).
+            depth: u32,
+            /// If set, the most bytes the objects of a window and their delta indices may take, before objects leave
+            /// the window early. The last object stays in the window in any case. `git` sets no limit by default
+            /// (`pack.windowMemory`).
+            window_memory: Option<u64>,
+        },
     }
 
     /// Configuration options for the pack generation functions provided in [`iter_from_counts()`][crate::data::output::entry::iter_from_counts()].
